@@ -1,20 +1,43 @@
 //! Shared state for a run: repository, configuration, and the GitHub client.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
 use crate::git::Git;
-use crate::github::{self, GitHub, RepoCoordinates};
+use crate::github::{self, GitHub, ReleaseInfo, RepoCoordinates};
 use crate::{auth, Error, ErrorCode, Progress, Result, Warning};
 
 pub struct Forge {
     pub github: GitHub,
     pub coordinates: RepoCoordinates,
+    /// The repository's releases, fetched once per run. The exists-check
+    /// only matches a tag against this list, so reloading — for example
+    /// while cycling the version — never waits on GitHub again.
+    releases: Mutex<Option<Arc<Vec<ReleaseInfo>>>>,
 }
 
 impl Forge {
     pub fn slug(&self) -> String {
         self.coordinates.slug()
+    }
+
+    /// Every release on the repository. The first call fetches the list;
+    /// later calls reuse it, so only the local tag lookup is redone.
+    pub fn releases(&self) -> Result<Arc<Vec<ReleaseInfo>>> {
+        let mut cached = self
+            .releases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(releases) = cached.as_ref() {
+            return Ok(Arc::clone(releases));
+        }
+
+        let releases = Arc::new(self.github.list_releases(&self.coordinates)?);
+        *cached = Some(Arc::clone(&releases));
+
+        Ok(releases)
     }
 }
 
@@ -104,6 +127,7 @@ impl Context {
                                     owner: info.owner.login,
                                     repo: info.name,
                                 },
+                                releases: Mutex::new(None),
                             });
                         }
                         Err(error) if !require_forge => {

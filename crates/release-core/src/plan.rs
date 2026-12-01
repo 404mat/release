@@ -307,9 +307,29 @@ pub struct PlanInputs {
     pub remote_available: bool,
 }
 
+/// The error returned when a newer reload supersedes this run. The frontends
+/// discard it: a newer run already renders the repository.
+fn superseded() -> Error {
+    Error::other("Superseded by a newer reload.")
+}
+
 /// Reads repository state and the data needed to render a changelog.
-pub fn load(ctx: &Context, opts: &Options, progress: &dyn Progress) -> Result<PlanInputs> {
+///
+/// `canceled` is polled before every phase that can take noticeable time —
+/// the remote fetch, the release check, the credits lookups. A run that a
+/// newer reload supersedes stops instead of racing it to completion, so its
+/// result can never overwrite the newer one's.
+pub fn load(
+    ctx: &Context,
+    opts: &Options,
+    progress: &dyn Progress,
+    canceled: &dyn Fn() -> bool,
+) -> Result<PlanInputs> {
     opts.validate()?;
+
+    if canceled() {
+        return Err(superseded());
+    }
 
     let git = &ctx.git;
 
@@ -336,6 +356,10 @@ pub fn load(ctx: &Context, opts: &Options, progress: &dyn Progress) -> Result<Pl
     let branch = git.current_branch()?;
 
     if !opts.offline && !opts.no_fetch && ctx.remote_available {
+        if canceled() {
+            return Err(superseded());
+        }
+
         progress.start(&format!("Fetching from {}", ctx.config.remote));
 
         match git.fetch(&ctx.config.remote, ctx.config.fetch_timeout) {
@@ -454,14 +478,20 @@ pub fn load(ctx: &Context, opts: &Options, progress: &dyn Progress) -> Result<Pl
     let mut existing_url = None;
 
     if let Some(forge) = &ctx.forge {
+        if canceled() {
+            return Err(superseded());
+        }
+
         progress.start("Checking if release already exists");
 
-        match forge.github.list_releases(&forge.coordinates) {
+        // The list is fetched once per run and reused; only the tag lookup
+        // below is per-release, so cycling the version stays local.
+        match forge.releases() {
             Ok(releases) => {
-                for release in releases {
+                for release in releases.iter() {
                     if release.tag_name == planned_tags[0].tag {
                         existing_release = Some(release.id);
-                        existing_url = Some(release.html_url);
+                        existing_url = Some(release.html_url.clone());
                         break;
                     }
                 }
@@ -501,11 +531,19 @@ pub fn load(ctx: &Context, opts: &Options, progress: &dyn Progress) -> Result<Pl
 
     if let Some(forge) = &ctx.forge {
         if !numbers.is_empty() {
+            if canceled() {
+                return Err(superseded());
+            }
+
             let list: Vec<u64> = numbers.into_iter().collect();
             authors = forge.github.pull_authors(&forge.coordinates, &list);
         }
 
         if let Some(latest) = &loaded.latest {
+            if canceled() {
+                return Err(superseded());
+            }
+
             release_author = forge.github.username_for_email(&latest.author);
         }
     }
@@ -904,6 +942,9 @@ fn build_effects(
 mod tests {
     use super::*;
     use crate::commits::Commit;
+    use crate::context::Context;
+    use crate::git::Git;
+    use crate::progress::Silent;
 
     fn commit(hash: &str, title: &str, description: &str) -> Commit {
         Commit {
@@ -912,6 +953,51 @@ mod tests {
             description: description.to_string(),
             author: "dev@example.com".to_string(),
         }
+    }
+
+    fn repository(name: &str) -> Context {
+        let dir = std::env::temp_dir().join(format!(
+            "release-plan-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let git = Git::new(&dir);
+        git.run(&["init", "-q"]).unwrap();
+        git.run(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.run(&["config", "user.name", "Test"]).unwrap();
+
+        std::fs::write(dir.join("package.json"), "{\"version\": \"1.0.0\"}").unwrap();
+        git.add_all().unwrap();
+        git.commit("initial").unwrap();
+        git.run(&["tag", "v1.0.0"]).unwrap();
+
+        std::fs::write(dir.join("b.txt"), "b").unwrap();
+        git.add_all().unwrap();
+        git.commit("Add a shiny feature (#12)").unwrap();
+
+        Context::open(dir, true, false, &Silent).unwrap()
+    }
+
+    #[test]
+    fn a_superseded_load_stops_before_reading_the_repository() {
+        let ctx = repository("superseded");
+
+        let error = load(&ctx, &Options::default(), &Silent, &|| true).unwrap_err();
+
+        assert_eq!(error.message, "Superseded by a newer reload.");
+    }
+
+    #[test]
+    fn a_live_load_runs_to_completion() {
+        let ctx = repository("live");
+
+        let inputs = load(&ctx, &Options::default(), &Silent, &|| false).unwrap();
+
+        assert_eq!(inputs.commits.all.len(), 1);
+        assert_eq!(inputs.commits.all[0].title, "Add a shiny feature (#12)");
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod app;
 pub mod ui;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -106,23 +107,38 @@ enum ProgressEvent {
 }
 
 enum Msg {
-    Loaded(Result<(Arc<Context>, PlanInputs, Vec<String>)>),
+    Loaded {
+        epoch: u64,
+        result: Result<(Arc<Context>, PlanInputs, Vec<String>)>,
+    },
     Applied(Result<Outcome>),
-    Progress(ProgressEvent),
+    Progress {
+        epoch: u64,
+        event: ProgressEvent,
+    },
 }
 
 struct TuiProgress {
     tx: Mutex<Sender<Msg>>,
+    /// The run this progress belongs to. Events from superseded runs are
+    /// dropped, so an old reload cannot overwrite newer status text.
+    epoch: u64,
 }
 
 impl TuiProgress {
-    fn new(tx: Sender<Msg>) -> Self {
-        Self { tx: Mutex::new(tx) }
+    fn new(tx: Sender<Msg>, epoch: u64) -> Self {
+        Self {
+            tx: Mutex::new(tx),
+            epoch,
+        }
     }
 
     fn send(&self, event: ProgressEvent) {
         if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(Msg::Progress(event));
+            let _ = tx.send(Msg::Progress {
+                epoch: self.epoch,
+                event,
+            });
         }
     }
 }
@@ -164,7 +180,12 @@ fn event_loop(terminal: &mut Tui, options: Options) -> Result<()> {
 
     let mut context: Option<Arc<Context>> = None;
 
-    spawn_initial_load(tx.clone(), options);
+    // Every spawned run carries the current epoch. A new run bumps it, which
+    // supersedes the previous one: the interface drops its result and the
+    // run itself stops at its next checkpoint instead of racing to finish.
+    let epoch = Arc::new(AtomicU64::new(0));
+
+    spawn_initial_load(tx.clone(), options, Arc::clone(&epoch));
 
     loop {
         terminal
@@ -173,25 +194,36 @@ fn event_loop(terminal: &mut Tui, options: Options) -> Result<()> {
 
         while let Ok(message) = rx.try_recv() {
             match message {
-                Msg::Progress(event) => apply_progress(&mut app, event),
-                Msg::Loaded(result) => match result {
-                    Ok((ctx, inputs, branches)) => {
-                        context = Some(ctx);
-                        app.loaded(inputs, branches);
+                Msg::Progress { epoch: run, event } => {
+                    if run == epoch.load(Ordering::Relaxed) {
+                        apply_progress(&mut app, event);
                     }
-                    Err(error) => {
-                        app.error = Some(error);
+                }
+                Msg::Loaded { epoch: run, result } => {
+                    if run != epoch.load(Ordering::Relaxed) {
+                        // A newer reload superseded this run.
+                        continue;
+                    }
 
-                        if app.inputs.is_some() {
-                            // A reload failed (for example an invalid option
-                            // combination): keep the current plan and stay usable.
-                            app.mode = Mode::Editing;
-                            app.status.clear();
-                        } else {
-                            app.mode = Mode::Failed;
+                    match result {
+                        Ok((ctx, inputs, branches)) => {
+                            context = Some(ctx);
+                            app.loaded(inputs, branches);
+                        }
+                        Err(error) => {
+                            app.error = Some(error);
+
+                            if app.inputs.is_some() {
+                                // A reload failed (for example an invalid option
+                                // combination): keep the current plan and stay usable.
+                                app.mode = Mode::Editing;
+                                app.status.clear();
+                            } else {
+                                app.mode = Mode::Failed;
+                            }
                         }
                     }
-                },
+                }
                 Msg::Applied(result) => match result {
                     Ok(outcome) => {
                         app.release_url = outcome.release_url.clone();
@@ -235,21 +267,33 @@ fn event_loop(terminal: &mut Tui, options: Options) -> Result<()> {
                 if let Some(ctx) = &context {
                     app.mode = Mode::Loading;
                     app.status = "Reloading…".to_string();
-                    spawn_reload(tx.clone(), Arc::clone(ctx), app.options.clone(), true);
+                    spawn_reload(
+                        tx.clone(),
+                        Arc::clone(ctx),
+                        app.options.clone(),
+                        true,
+                        Arc::clone(&epoch),
+                    );
                 } else {
                     // The initial load failed (for example because gh was not
                     // authenticated yet); retry the whole setup.
                     app.error = None;
                     app.mode = Mode::Loading;
                     app.status = "Retrying…".to_string();
-                    spawn_initial_load(tx.clone(), app.options.clone());
+                    spawn_initial_load(tx.clone(), app.options.clone(), Arc::clone(&epoch));
                 }
             }
             Action::ReloadLocal => {
                 if let Some(ctx) = &context {
                     app.mode = Mode::Loading;
                     app.status = "Reloading…".to_string();
-                    spawn_reload(tx.clone(), Arc::clone(ctx), app.options.clone(), false);
+                    spawn_reload(
+                        tx.clone(),
+                        Arc::clone(ctx),
+                        app.options.clone(),
+                        false,
+                        Arc::clone(&epoch),
+                    );
                 }
             }
             Action::Edit => {
@@ -301,7 +345,7 @@ fn event_loop(terminal: &mut Tui, options: Options) -> Result<()> {
 
                 app.mode = Mode::Applying;
                 app.status = "Applying the release…".to_string();
-                spawn_apply(tx.clone(), Arc::clone(ctx), plan);
+                spawn_apply(tx.clone(), Arc::clone(ctx), plan, Arc::clone(&epoch));
             }
         }
     }
@@ -323,9 +367,12 @@ fn apply_progress(app: &mut App, event: ProgressEvent) {
     }
 }
 
-fn spawn_initial_load(tx: Sender<Msg>, options: Options) {
+fn spawn_initial_load(tx: Sender<Msg>, options: Options, epoch: Arc<AtomicU64>) {
+    let run = epoch.fetch_add(1, Ordering::Relaxed) + 1;
+    let canceled = move || epoch.load(Ordering::Relaxed) != run;
+
     thread::spawn(move || {
-        let progress = TuiProgress::new(tx.clone());
+        let progress = TuiProgress::new(tx.clone(), run);
 
         let result = (|| -> Result<(Arc<Context>, PlanInputs, Vec<String>)> {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -334,27 +381,36 @@ fn spawn_initial_load(tx: Sender<Msg>, options: Options) {
             // tag-only release. Missing GitHub is surfaced as a warning, and
             // only fails at the moment a GitHub release would be uploaded.
             let ctx = Arc::new(Context::open(cwd, options.offline, false, &progress)?);
-            let inputs = plan::load(&ctx, &options, &progress)?;
+            let inputs = plan::load(&ctx, &options, &progress, &canceled)?;
             let branches = ctx.git.local_branches().unwrap_or_default();
 
             Ok((ctx, inputs, branches))
         })();
 
-        let _ = tx.send(Msg::Loaded(result));
+        let _ = tx.send(Msg::Loaded { epoch: run, result });
     });
 }
 
-fn spawn_reload(tx: Sender<Msg>, ctx: Arc<Context>, mut options: Options, fetch: bool) {
+fn spawn_reload(
+    tx: Sender<Msg>,
+    ctx: Arc<Context>,
+    mut options: Options,
+    fetch: bool,
+    epoch: Arc<AtomicU64>,
+) {
     if !fetch {
         // The entry fetch already ran; an internal reload should not hit the
         // network again.
         options.no_fetch = true;
     }
 
-    thread::spawn(move || {
-        let progress = TuiProgress::new(tx.clone());
+    let run = epoch.fetch_add(1, Ordering::Relaxed) + 1;
+    let canceled = move || epoch.load(Ordering::Relaxed) != run;
 
-        let result = plan::load(&ctx, &options, &progress).map(|inputs| {
+    thread::spawn(move || {
+        let progress = TuiProgress::new(tx.clone(), run);
+
+        let result = plan::load(&ctx, &options, &progress, &canceled).map(|inputs| {
             (
                 Arc::clone(&ctx),
                 inputs,
@@ -362,13 +418,18 @@ fn spawn_reload(tx: Sender<Msg>, ctx: Arc<Context>, mut options: Options, fetch:
             )
         });
 
-        let _ = tx.send(Msg::Loaded(result));
+        let _ = tx.send(Msg::Loaded { epoch: run, result });
     });
 }
 
-fn spawn_apply(tx: Sender<Msg>, ctx: Arc<Context>, plan: Plan) {
+fn spawn_apply(tx: Sender<Msg>, ctx: Arc<Context>, plan: Plan, epoch: Arc<AtomicU64>) {
+    // Applying cannot overlap a reload — the applying mode swallows every
+    // key — so tagging the progress with the current epoch always passes the
+    // message filter.
+    let run = epoch.load(Ordering::Relaxed);
+
     thread::spawn(move || {
-        let progress = TuiProgress::new(tx.clone());
+        let progress = TuiProgress::new(tx.clone(), run);
         let result = apply::apply(&plan, &ctx, &progress);
 
         let _ = tx.send(Msg::Applied(result));
@@ -438,7 +499,18 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             }
             _ => Action::None,
         },
-        Mode::Applying | Mode::Loading => Action::None,
+        Mode::Applying => Action::None,
+        // A reload is in flight but the repository is already loaded: cycling
+        // the version supersedes that run instead of waiting for it, so a
+        // quick series of presses never lags behind the last one.
+        Mode::Loading if app.inputs.is_some() => match key.code {
+            KeyCode::Char('v') => {
+                app.cycle_release_type();
+                Action::ReloadLocal
+            }
+            _ => Action::None,
+        },
+        Mode::Loading => Action::None,
         Mode::Done => match key.code {
             KeyCode::Char('o') => {
                 if let Some(url) = &app.release_url {
@@ -587,6 +659,32 @@ mod tests {
 
         assert!(matches!(action, Action::ReloadLocal));
         assert_eq!(app.options.release_type.as_deref(), Some("patch"));
+    }
+
+    #[test]
+    fn v_supersedes_an_in_flight_reload() {
+        let mut app = App::new(Options::default());
+        app.loaded(
+            crate::app::fixture_inputs(&[("aaa", "Do a thing")]),
+            Vec::new(),
+        );
+        app.mode = Mode::Loading;
+
+        let action = handle_key(&mut app, press(KeyCode::Char('v')));
+
+        assert!(matches!(action, Action::ReloadLocal));
+        assert_eq!(app.options.release_type.as_deref(), Some("patch"));
+    }
+
+    #[test]
+    fn keys_wait_for_the_initial_load() {
+        let mut app = App::new(Options::default());
+        app.mode = Mode::Loading;
+
+        let action = handle_key(&mut app, press(KeyCode::Char('v')));
+
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.options.release_type, None);
     }
 
     #[test]

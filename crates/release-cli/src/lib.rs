@@ -65,7 +65,8 @@ pub fn execute(
 
     maybe_notice_update(&ctx, &options, json, style);
 
-    let inputs = plan::load(&ctx, &options, progress)?;
+    // The CLI plans exactly one run, so nothing can supersede it.
+    let inputs = plan::load(&ctx, &options, progress, &|| false)?;
     let decisions = resolve_decisions(&inputs, &options)?;
     let plan = plan::compose(&inputs, &options, &decisions, true)?;
     plan::ensure_pushable(&plan, &ctx.config.remote)?;
