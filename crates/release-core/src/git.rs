@@ -483,8 +483,7 @@ mod tests {
         git.commit("initial").unwrap();
 
         let branch = git.current_branch().unwrap();
-        git.push().unwrap();
-        git.run(&["branch", "--set-upstream-to", &format!("origin/{branch}")])
+        git.run(&["push", "--set-upstream", "origin", &branch])
             .unwrap();
 
         (work, git)
