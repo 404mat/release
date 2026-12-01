@@ -46,7 +46,21 @@ pub fn run(options: Options) -> i32 {
     }
 }
 
+/// A bare start opens planning the next release instead of replaying the
+/// last one: "patch", the first stop of the version cycle. The cycle still
+/// reaches "none" — re-releasing the tag that is already out — a few
+/// presses of `v` later.
+fn opening_options(mut options: Options) -> Options {
+    if options.release_type.is_none() {
+        options.release_type = Some("patch".to_string());
+    }
+
+    options
+}
+
 fn run_inner(options: Options) -> Result<()> {
+    let options = opening_options(options);
+
     let mut terminal = setup_terminal()?;
 
     let _guard = TerminalGuard;
@@ -648,6 +662,25 @@ mod tests {
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_bare_start_plans_the_next_patch_release() {
+        let options = opening_options(Options::default());
+
+        assert_eq!(options.release_type.as_deref(), Some("patch"));
+    }
+
+    #[test]
+    fn an_explicit_bump_is_left_alone() {
+        let options = Options {
+            release_type: Some("minor".to_string()),
+            ..Options::default()
+        };
+
+        let options = opening_options(options);
+
+        assert_eq!(options.release_type.as_deref(), Some("minor"));
     }
 
     #[test]
